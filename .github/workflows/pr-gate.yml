@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   validate:
-    name: pr-gate
+    name: common-tests
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -20,3 +20,64 @@ jobs:
           $ErrorActionPreference = 'Stop'
           ./Build.ps1 -JavaHome $env:JAVA_HOME_21_X64 -AndroidSdk $env:ANDROID_HOME -OutputRoot (Join-Path $env:RUNNER_TEMP 'usb-audio')
           if (-not (Test-Path (Join-Path $env:RUNNER_TEMP 'usb-audio/usb-mic-priority.dex'))) { throw 'Missing built service' }
+  scope:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      platform: ${{ steps.detect.outputs.platform }}
+    steps:
+      - id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" > "$RUNNER_TEMP/changed.json"
+          python3 - <<'PY'
+          import fnmatch, json, os
+          from pathlib import Path
+          rows = [f for page in json.loads((Path(os.environ["RUNNER_TEMP"])/"changed.json").read_text()) for f in page]
+          patterns = ["src/*","tests/*","Manage-UsbMicPriority.ps1","Build.ps1","Test-DeviceAudio.ps1",".github/workflows/pr-gate.yml",".github/ci/*"]
+          paths = {p for f in rows for p in (f["filename"], f.get("previous_filename")) if p}
+          selected = len(rows) >= 3000 or any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in patterns)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("platform=" + str(selected).lower(), file=output)
+          PY
+  device:
+    needs: scope
+    if: needs.scope.outputs.platform == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Allow acceleration on the disposable runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          disable-animations: true
+          script: bash .github/ci/test_android.sh
+  require:
+    name: pr-gate
+    if: always()
+    needs: [scope, validate, device]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every applicable suite
+        env:
+          SCOPE: ${{ needs.scope.result }}
+          COMMON: ${{ needs.validate.result }}
+          SELECTED: ${{ needs.scope.outputs.platform }}
+          PLATFORM: ${{ needs.device.result }}
+        run: |
+          set -eu
+          test "$SCOPE" = success && test "$COMMON" = success
+          case "$SELECTED" in true) expected=success ;; false) expected=skipped ;; *) exit 1 ;; esac
+          for result in $PLATFORM; do test "$result" = "$expected"; done
