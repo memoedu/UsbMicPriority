@@ -1,0 +1,22 @@
+name: Pull request validation
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validate:
+    name: pr-gate
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and test Android routing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./Build.ps1 -JavaHome $env:JAVA_HOME_21_X64 -AndroidSdk $env:ANDROID_HOME -OutputRoot (Join-Path $env:RUNNER_TEMP 'usb-audio')
+          if (-not (Test-Path (Join-Path $env:RUNNER_TEMP 'usb-audio/usb-mic-priority.dex'))) { throw 'Missing built service' }
